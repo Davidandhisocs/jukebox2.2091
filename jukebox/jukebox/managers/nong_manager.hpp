@@ -1,203 +1,469 @@
-#pragma once
+#include "jukebox/managers/nong_manager.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <Geode/Result.hpp>
+#include <Geode/binding/LevelTools.hpp>
+#include <Geode/binding/MusicDownloadManager.hpp>
+#include <Geode/binding/SongInfoObject.hpp>
+#include <Geode/loader/Event.hpp>
 #include <Geode/loader/Log.hpp>
-#include <Geode/loader/Mod.hpp>
+#include <Geode/mapping/CCFileUtils.hpp>
+#include <Geode/utils/async.hpp>
 #include <Geode/utils/file.hpp>
-#include <asp/fs.hpp>
+#include <Geode/utils/general.hpp>
+#include <arc/future/Future.hpp>
+#include <asp/fs/Path.hpp>
+#include <asp/fs/fs.hpp>
 #include <asp/fs/std.hpp>  // IWYU pragma: keep
+#include <asp/iter.hpp>
+#include <asp/iter/Split.hpp>
+#include <fmt/format.h>
+#include <matjson.hpp>
 
+#include "jukebox/compat/compat.hpp"
+#include "jukebox/compat/v2.hpp"
+#include "jukebox/events/get_song_info.hpp"
+#include "jukebox/events/song_download_finished.hpp"
+#include "jukebox/events/song_error.hpp"
+#include "jukebox/managers/index_manager.hpp"
 #include "jukebox/nong/nong.hpp"
+#include "jukebox/nong/nong_serialize.hpp"
+#include "jukebox/utils/random_string.hpp"
+
+using namespace geode::prelude;
 
 namespace jukebox {
 
-class NongManager {
-protected:
-    Manifest m_manifest;
-    bool m_initialized = false;
+std::optional<Nongs*> NongManager::getNongs(int songID) {
+    if (!m_manifest.m_nongs.contains(songID)) { return std::nullopt; }
 
-    NongManager() = default;
+    return m_manifest.m_nongs[songID].get();
+}
 
-    void setupManifestPath() {
-        const asp::fs::Path path = this->baseManifestPath();
+std::vector<std::string> NongManager::getVerifiedNongsForLevel(int levelID, std::vector<int> songIDs) {
+    std::vector<std::string> verifiedNongs;
 
-        if (!asp::fs::exists(path)) {
-            auto createDirRes = geode::utils::file::createDirectory(path);
-            if (createDirRes.isErr()) {
-                geode::log::error("Failed to create manifest path {}: {}", path, createDirRes.unwrapErr());
+    for (const int songID : songIDs) {
+        auto nongs = this->getNongs(songID);
+
+        if (!nongs.has_value()) { continue; }
+
+        // For each indexSong, check if it contains the given levelID in its
+        // verifiedLevelIDs field.
+        for (auto* const indexSong : nongs.value()->indexSongs()) {
+            if (auto& ids = indexSong->verifiedLevelIDs; std::ranges::find(ids, levelID) != ids.end()) {
+                verifiedNongs.push_back(indexSong->uniqueID);
             }
         }
     }
 
-    geode::Result<> saveNongs(std::optional<int> saveId = std::nullopt);
-    geode::Result<std::unique_ptr<Nongs>> loadNongsFromPath(const asp::fs::Path& path);
+    return verifiedNongs;
+}
 
-    geode::Result<> migrateV2();
+int NongManager::getCurrentManifestVersion() const { return m_manifest.m_version; }
 
-public:
-    NongManager(const NongManager&) = delete;
-    NongManager(NongManager&&) = delete;
+int NongManager::getStoredIDCount() const { return m_manifest.m_nongs.size(); }
 
-    NongManager& operator=(const NongManager&) = delete;
-    NongManager& operator=(NongManager&&) = delete;
+int NongManager::adjustSongID(int id, bool robtop) {
+    if (!robtop || id < 0) { return id; }
+    return -id - 1;
+}
 
-    std::optional<Nongs*> m_currentlyPreparingNong = std::nullopt;
+bool NongManager::hasSongID(int id) const { return m_manifest.m_nongs.contains(id); }
 
-    bool init();
+Result<Nongs*> NongManager::initSongID(SongInfoObject* obj, int id, bool robtop) {
+    int adjusted = this->adjustSongID(id, robtop);
 
-    bool initialized() const { return m_initialized; }
+    if (this->hasSongID(adjusted)) { return Err("Song already exists"); }
 
-    asp::fs::Path baseManifestPath() {
-        static asp::fs::Path path =
-            geode::Mod::get()->getSaveDir() / "manifest";
-        return path;
+    if (!obj && robtop) { return Err("Critical. No song object for RobTop song"); }
+
+    if (obj && robtop) {
+#ifndef GEODE_IS_IOS
+        std::string filename = LevelTools::getAudioFileName(id);
+#else
+        std::string filename = fmt::format("{}.mp3", id);
+#endif
+        asp::fs::Path gdDir = asp::fs::Path(CCFileUtils::sharedFileUtils()->getWritablePath2().c_str());
+        std::unique_ptr<Nongs> nongs = std::make_unique<Nongs>(Nongs {
+            adjusted, LocalSong {
+                          SongMetadata {adjusted, jukebox::random_string(16), obj->m_songName, obj->m_artistName},
+                          gdDir / "Resources" / filename
+                      }
+        });
+
+        Nongs* n = nongs.get();
+        m_manifest.m_nongs.insert({adjusted, std::move(nongs)});
+        IndexManager::get().registerIndexNongs(n);
+
+        return Ok(n);
     }
 
-    asp::fs::Path baseNongsPath() {
-        static asp::fs::Path path = geode::Mod::get()->getSaveDir() / "nongs";
-        return path;
+    if (!obj) {
+        // See if we already have it stored in the savefile
+        obj = MusicDownloadManager::sharedState()->getSongInfoObject(id);
     }
 
-    [[nodiscard]] bool hasSongID(int id) const;
+    if (!obj) {
+        // Try fetch song info from servers
+        MusicDownloadManager::sharedState()->getSongInfo(id, true);
+        std::unique_ptr<Nongs> nongs = std::make_unique<Nongs>(Nongs {id, LocalSong::createUnknown(id)});
 
-    geode::Result<Nongs*> initSongID(SongInfoObject* obj, int id, bool robtop);
+        Nongs* n = nongs.get();
+        m_manifest.m_nongs.insert({adjusted, std::move(nongs)});
 
-    /**
-     * Adjusts a song ID with respect to Robtop songs
-     */
-    int adjustSongID(int id, bool robtop);
+        IndexManager::get().registerIndexNongs(n);
+        return Ok(n);
+    }
 
-    /**
-     * Execute callbacks stored for getSongInfo for a songID, if they exist
-     */
-    void resolveSongInfoCallback(int id);
+    // Finally, if obj exists just insert normally
+    std::unique_ptr<Nongs> nongs = std::make_unique<Nongs>(Nongs {
+        adjusted, LocalSong {
+                      SongMetadata {adjusted, jukebox::random_string(16), obj->m_songName, obj->m_artistName},
+                      asp::fs::Path(MusicDownloadManager::sharedState()->pathForSong(id).c_str())
+                  }
+    });
 
-    /**
-     * Gets the current manifest version stored in state
-     */
-    [[nodiscard]] int getCurrentManifestVersion() const;
+    Nongs* n = nongs.get();
+    m_manifest.m_nongs.insert({adjusted, std::move(nongs)});
 
-    /**
-     * Gets the current number of song IDs that have been added to the manifest
-     */
-    [[nodiscard]] int getStoredIDCount() const;
+    IndexManager::get().registerIndexNongs(n);
+    return Ok(n);
+}
 
-    /**
-     * Fetches all NONG data for a certain songID
-     *
-     * @param songID the id of the song
-     * @return the data from the JSON or nullopt if it wasn't created yet
-     */
-    std::optional<Nongs*> getNongs(int songID);
+bool NongManager::init() {
+    if (m_initialized) { return true; }
 
-    /**
-     * Returns all the uniqueIDs of nongs that are verified for the given level
-     * ID
-     *
-     * @param levelID the id of the level
-     * @param songIDs list of all the song ids to check their nongs
-     * @return List of all uniqueIDs of nongs that are verified for the given
-     * level ID
-     */
-    std::vector<std::string> getVerifiedNongsForLevel(int levelID, std::vector<int> songIDs);
+    event::SongError().listen([](const event::SongErrorData& event) { log::error("{}", event.error()); }).leak();
 
-    /**
-     * Returns whether the nong is verified for the a song in a level
-     *
-     * @param levelID the id of the level
-     * @param songID the id of a song in the level
-     * @param uniqueID the id of the nong
-     * @return Boolean for whether the nong is verified
-     */
-    bool isNongVerifiedForLevelSong(int levelID, int songID, std::string_view uniqueID);
+    event::GetSongInfo()
+        .listen([this](const event::GetSongInfoData& event) {
+            const std::optional<Nongs*> nongs = this->getNongs(event.gdId());
+            if (!nongs.has_value()) { return ListenerResult::Stop; }
+            SongMetadata* defaultSongMetadata = nongs.value()->defaultSong()->metadata();
+            if (event.songName() == defaultSongMetadata->name && event.artistName() == defaultSongMetadata->artist) {
+                return ListenerResult::Stop;
+            }
 
-    /**
-     * Checks if the given level has a verified song for any of the given song
-     * IDs
-     *
-     * @param levelID the id of the level
-     * @param songIDs list of all the song ids to check
-     * @return Whether one of the songs has a verified nong for the level
-     */
-    bool isNongVerified(int levelID, std::vector<int> songIDs);
+            defaultSongMetadata->name = event.songName();
+            defaultSongMetadata->artist = event.artistName();
 
-    /**
-     * Formats a size in bytes to a x.xxMB string
-     *
-     * @param path the path to calculate the filesize of
-     *
-     * @return the formatted size, with the format x.xxMB
-     */
-    std::string getFormattedSize(const asp::fs::Path& path);
+            if (auto saveRes = this->saveNongs(event.gdId()); saveRes.isErr()) {
+                log::error("Failed to save song {} metadata update: {}", event.gdId(), saveRes.unwrapErr());
+            }
 
-    /**
-     * Calculates the total size of multiple assets, then writes it to a string.
-     * Runs on a separate thread. Returns a task that will resolve to the total
-     * size.
-     *
-     * @param songs string of song ids, separated by commas
-     * @param sfx string of sfx ids, separated by commas
-     * @param resourcesDir CCFileUtils::get()->getWritablePath2() / "Resources"
-     * @param songDir CCFileUtils::get()->getWritablePath()
-     */
-    arc::Future<std::string> getMultiAssetSizes(
-        std::string songs, std::string sfx, asp::fs::Path resourcesDir, asp::fs::Path songDir
+            return ListenerResult::Propagate;
+        })
+        .leak();
+
+    event::SongDownloadFinished()
+        .listen([this](const event::SongDownloadFinishedData& event) {
+            const auto nongsOpt = this->getNongs(event.destination()->metadata()->gdID);
+
+            if (!nongsOpt) { return ListenerResult::Propagate; }
+
+            Nongs* nongs = nongsOpt.value();
+
+            if (GEODE_UNWRAP_IF_ERR(err, nongs->setActive(event.destination()->metadata()->uniqueID))) {
+                log::error(
+                    "Failed to set newly downloaded song {} as active: {}", event.destination()->metadata()->uniqueID,
+                    err
+                );
+            }
+
+            return ListenerResult::Propagate;
+        })
+        .leak();
+
+    log::info("Starting NONG read");
+
+    const asp::fs::Path path = this->baseManifestPath();
+    if (!asp::fs::exists(path)) {
+        log::info("No manifest directory found. Creating...");
+        auto createDirRes = geode::utils::file::createDirectory(path);
+        if (createDirRes.isErr()) {
+            log::error("Failed to create the manifest directory: {}", createDirRes.unwrapErr());
+        }
+    }
+    if (const asp::fs::Path nongsPath = this->baseNongsPath();
+        !asp::fs::exists(nongsPath)) {
+        auto createDirRes = geode::utils::file::createDirectory(nongsPath);
+        if (createDirRes.isErr()) {
+            log::error("Failed to create nongs directory {}: {}", nongsPath, createDirRes.unwrapErr());
+        }
+    }
+
+    auto iterRes = asp::fs::iterDir(path);
+    if (iterRes.isErr()) {
+        log::error("Failed to iterate directory {}: {}", path, iterRes.unwrapErr());
+        return false;
+    }
+
+    for (auto dirResult : iterRes.unwrap()) {
+        if (dirResult.isErr()) {
+            log::warn("Failed to read directory entry: {}", dirResult.unwrapErr());
+            continue;
+        }
+        auto& entry = dirResult.unwrap();
+        if (!entry.isFile() || entry.path.extension() != "json") { continue; }
+
+        auto res = this->loadNongsFromPath(entry.path);
+        if (res.isErr()) {
+            log::error("Failed to read file {}: {}", entry.path, res.unwrapErr());
+            auto renameRes = asp::fs::rename(entry.path, asp::fs::Path(entry.path.string() + ".bak"));
+            if (renameRes.isErr()) {
+                auto err = renameRes.unwrapErr();
+                log::error("Failed to rename file {}: {}", entry.path, err);
+            }
+            continue;
+        }
+
+        std::unique_ptr<Nongs> ptr = std::move(res.unwrap());
+        int id = ptr->songID();
+
+        m_manifest.m_nongs.insert({id, std::move(ptr)});
+    }
+
+    log::info("Read {} files successfully!", m_manifest.m_nongs.size());
+
+    if (Result<> res = this->migrateV2(); res.isErr()) { log::error("{}", res.unwrapErr()); }
+
+    m_initialized = true;
+    return true;
+}
+
+Result<> NongManager::migrateV2() {
+    if (bool migrate = compat::v2::manifestExists(); !migrate) {
+        log::info("Nothing to migrate from V2!");
+        return Ok();
+    }
+
+    using CompatMap = std::unordered_map<int, compat::CompatManifest>;
+    GEODE_UNWRAP_INTO(CompatMap manifest, compat::v2::parseManifest());
+
+    size_t i = 0;
+
+    for (const auto& [id, compatManifest] : manifest) {
+        if (!m_manifest.m_nongs.contains(id)) {
+            LocalSong defaultSong = compatManifest.defaultSong;
+            auto nongs = Nongs(id, std::move(defaultSong));
+            m_manifest.m_nongs.insert({id, std::make_unique<Nongs>(std::move(nongs))});
+
+            Nongs* n = m_manifest.m_nongs[id].get();
+            IndexManager::get().registerIndexNongs(n);
+        }
+
+        Nongs* nongs = m_manifest.m_nongs[id].get();
+
+        for (const LocalSong& song : compatManifest.songs) {
+            if (song.path().value() == compatManifest.defaultSong.path().value()) { continue; }
+            bool found = false;
+            for (std::unique_ptr<LocalSong>& stored : nongs->locals()) {
+                if (stored->metadata()->startOffset == song.metadata()->startOffset &&
+                    stored->metadata()->name == song.metadata()->name &&
+                    stored->metadata()->artist == song.metadata()->artist) {
+                    found = true;
+                }
+            }
+
+            if (found) { continue; }
+
+            LocalSong cp = song;
+            auto res = nongs->add(std::move(cp));
+            if (res.isErr()) { log::error("Failed to add migrated song to manifest: {}", res.unwrapErr()); }
+        }
+
+        if (auto setActiveRes = nongs->setActive(compatManifest.active.metadata()->uniqueID); setActiveRes.isErr()) {
+            log::error("Failed to set migrated active song for id {}: {}", id, setActiveRes.unwrapErr());
+        }
+
+        if (auto commitRes = nongs->commit(); commitRes.isErr()) {
+            log::error("Failed to commit migrated songs for id {}: {}", id, commitRes.unwrapErr());
+        }
+        i++;
+    }
+
+    log::info("Migrated {} ids from v2", i);
+    GEODE_UNWRAP(compat::v2::backupManifest(true));
+
+    return Ok();
+}
+
+Result<> NongManager::saveNongs(std::optional<int> saveID) {
+    const asp::fs::Path path = this->baseManifestPath();
+
+    if (!asp::fs::exists(path)) {
+        auto createDirRes = geode::utils::file::createDirectory(path);
+        if (createDirRes.isErr()) {
+            return Err("Failed to create the manifest directory: {}", createDirRes.unwrapErr());
+        }
+    }
+
+    for (const auto& entry : m_manifest.m_nongs) {
+        auto id = entry.first;
+
+        if (saveID.has_value() && saveID.value() != id) { continue; }
+
+        GEODE_UNWRAP(entry.second->commit());
+    }
+
+    return Ok();
+}
+
+Result<std::unique_ptr<Nongs>> NongManager::loadNongsFromPath(const asp::fs::Path& path) {
+    auto stem = std::string(path.stem().value_or(""));
+    GEODE_UNWRAP_INTO(int id, geode::utils::numFromString<int>(stem));
+
+    if (id == 0) { return Err("Invalid filename {}", path); }
+
+    GEODE_UNWRAP_INTO(
+        matjson::Value json,
+        geode::utils::file::readJson(path).mapErr([id](std::string err) {
+            return fmt::format("Couldn't parse JSON from file: {}", err);
+        })
     );
 
-    /**
-     * Add actions needed to fix a broken song default
-     * @param songID id of the song
-     */
-    void refetchDefault(int songID);
+    GEODE_UNWRAP_INTO(Nongs nongs, matjson::Serialize<Nongs>::fromJson(json, id).mapErr([id](std::string err) {
+        return fmt::format("Failed to parse JSON: {}", err);
+    }));
 
-    /**
-     * Add NONGs
-     * @param nong NONG to add
-     */
-    geode::Result<> addNongs(Nongs&& nong);
+    return Ok(std::make_unique<Nongs>(std::move(nongs)));
+}
 
-    /**
-     * Set active song
-     * @param gdSongID the id of the song in GD
-     * @param uniqueID the unique id of the song in Jukebox
-     */
-    geode::Result<> setActiveSong(int gdSongID, std::string uniqueID);
+bool NongManager::isNongVerifiedForLevelSong(const int levelID, int songID, const std::string_view uniqueID) {
+    // List the verified nongs for the given level and song
+    std::vector<std::string> verifiedNongs = NongManager::get().getVerifiedNongsForLevel(levelID, {songID});
+    return std::ranges::find(verifiedNongs, uniqueID) != verifiedNongs.end();
+}
 
-    /**
-     * Delete a song
-     * @param gdSongID the id of the song in GD
-     * @param uniqueID the unique id of the song in Jukebox
-     */
-    geode::Result<> deleteSong(int gdSongID, std::string uniqueID);
+std::string NongManager::getFormattedSize(const asp::fs::Path& path) {
+    auto sizeRes = asp::fs::fileSize(path);
+    if (sizeRes.isErr()) { return "N/A"; }
+    const auto size = sizeRes.unwrap();
+    double toMegabytes = static_cast<double>(size) / 1024.f / 1024.f;
+    return fmt::format("{:.2f}MB", toMegabytes);
+}
 
-    /**
-     * Delete a song's audio file
-     * @param gdSongID the id of the song in GD
-     * @param uniqueID the unique id of the song in Jukebox
-     */
-    geode::Result<> deleteSongAudio(int gdSongID, std::string uniqueID);
+arc::Future<std::string> NongManager::getMultiAssetSizes(
+    std::string songs, std::string sfx, const asp::fs::Path resourcesDir, const asp::fs::Path songDir
+) {
+    uintmax_t sum = 0.f;
+    auto sizeOf = [](const asp::fs::Path& p) -> uintmax_t { return asp::fs::fileSize(p).unwrapOr(0); };
 
-    /**
-     * Delete all NONGs for a song ID
-     * @param gdSongID id of the song
-     */
-    geode::Result<> deleteAllSongs(int gdSongID);
+    for (auto s : asp::iter::split(std::string_view(songs), ',')) {
+        Result<int> idRes = geode::utils::numFromString<int>(s);
+        if (idRes.isErr()) { continue; }
+        int id = idRes.unwrap();
+        auto result = this->getNongs(id);
+        if (!result.has_value()) { continue; }
+        auto* nongs = result.value();
+        if (nongs->isDefaultActive()) {
+            auto songObj = co_await async::waitForMainThread<SongInfoObject*>([id] {
+                return MusicDownloadManager::sharedState()->getSongInfoObject(id);
+            });
+            if (songObj && songObj.value() && songObj.value()->m_fileSize > 0.f) {
+                double filesizeMB = songObj.value()->m_fileSize;
+                sum += static_cast<uintmax_t>(filesizeMB * 1000000.f);
+                continue;
+            }
+        }
 
-    /**
-     * Get a path to a song file
-     */
-    asp::fs::Path generateSongFilePath(
-        const std::string& extension, std::optional<std::string> filename = std::nullopt
-    );
-
-    static NongManager& get() {
-        static NongManager instance;
-        return instance;
+        auto path = nongs->active()->path().value();
+        if (path.string().starts_with("songs/")) { path = resourcesDir / path; }
+        if (asp::fs::exists(path)) { sum += sizeOf(path); }
     }
-};
 
-}  // namespace jukebox
+    for (auto s : asp::iter::split(std::string_view(sfx), ',')) {
+        std::string filename = fmt::format("s{}.ogg", s);
+        auto localPath = resourcesDir / "sfx" / filename;
+
+        if (asp::fs::exists(localPath)) {
+            sum += sizeOf(localPath);
+            continue;
+        }
+        auto path = songDir / filename;
+        if (asp::fs::exists(path)) { sum += sizeOf(path); }
+    }
+
+    double toMegabytes = static_cast<double>(sum) / 1000000.f;
+    co_return fmt::format("{:.2f}MB", toMegabytes);
+}
+
+void NongManager::refetchDefault(const int songID) {
+#ifndef GEODE_IS_IOS
+    MusicDownloadManager::sharedState()->clearSong(songID);
+#endif
+    MusicDownloadManager::sharedState()->getSongInfo(songID, true);
+}
+
+Result<> NongManager::addNongs(Nongs&& nongs) {
+    if (!m_manifest.m_nongs.contains(nongs.songID())) { return Err("Song not initialized in manifest"); }
+
+    auto& manifestNongs = m_manifest.m_nongs.at(nongs.songID());
+    if (auto err = manifestNongs->merge(std::move(nongs)); err.isErr()) { return err; }
+    return saveNongs(manifestNongs->songID());
+}
+
+Result<> NongManager::setActiveSong(int gdSongID, std::string uniqueID) {
+    auto nongs = getNongs(gdSongID);
+    if (!nongs.has_value()) { return Err("Song not initialized in manifest"); }
+    if (auto err = nongs.value()->setActive(uniqueID); err.isErr()) { return err; }
+    return saveNongs(gdSongID);
+}
+
+Result<> NongManager::deleteSong(int gdSongID, std::string uniqueID) {
+    std::optional<Nongs*> nongs = this->getNongs(gdSongID);
+    if (!nongs.has_value()) { return Err("Song not initialized in manifest"); }
+
+    GEODE_UNWRAP(nongs.value()->deleteSong(uniqueID).mapErr([](std::string err) {
+        return fmt::format("Couldn't delete Nong: {}", err);
+    }));
+
+    return nongs.value()->commit();
+}
+
+Result<> NongManager::deleteSongAudio(int gdSongID, std::string uniqueID) {
+    auto nongs = getNongs(gdSongID);
+    if (!nongs.has_value()) { return Err("Song not initialized in manifest"); }
+
+    GEODE_UNWRAP(nongs.value()->deleteSongAudio(uniqueID).mapErr([](std::string err) {
+        return fmt::format("Couldn't delete Nong: {}", err);
+    }));
+
+    return saveNongs(gdSongID);
+}
+
+Result<> NongManager::deleteAllSongs(int gdSongID) {
+    auto nongs = this->getNongs(gdSongID);
+    if (!nongs.has_value()) { return Err("Song not initialized in manifest"); }
+    if (auto err = m_manifest.m_nongs.at(gdSongID)->deleteAllSongs(); err.isErr()) { return err; }
+    return this->saveNongs(gdSongID);
+}
+
+asp::fs::Path NongManager::generateSongFilePath(
+    const std::string& extension, std::optional<std::string> filename
+) {
+    auto unique = filename.value_or(jukebox::random_string(16));
+    auto destination = Mod::get()->getSaveDir() / "nongs";
+    if (!asp::fs::exists(destination)) {
+        auto createDirRes = asp::fs::createDir(destination);
+        if (createDirRes.isErr()) {
+            log::error("Failed to create nongs save directory {}: {}", destination, createDirRes.unwrapErr());
+        }
+    }
+    unique += extension;
+    destination = destination / unique;
+    return destination;
+}
+
+};  // namespace jukebox
